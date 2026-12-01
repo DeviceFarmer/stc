@@ -1,0 +1,53 @@
+{
+  "name": "@devicefarmer/stc",
+  "version": "0.0.0",
+  "description": "Command-line client for STF: sign in with an access token and connect adb to STF devices through the STF ADB gateway.",
+  "keywords": [
+    "adb",
+    "android",
+    "cli",
+    "devicefarmer",
+    "stf"
+  ],
+  "homepage": "https://github.com/DeviceFarmer/stc#readme",
+  "bugs": {
+    "url": "https://github.com/DeviceFarmer/stc/issues"
+  },
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Device Farmer",
+    "email": "contact@devicefarmer.com",
+    "url": "https://devicefarmer.com/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DeviceFarmer/stc.git"
+  },
+  "type": "module",
+  "bin": {
+    "stc": "dist/stc.mjs"
+  },
+  "files": [
+    "dist",
+    "NOTICE"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist', {recursive: true, force: true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "node --test \"test/**/*.test.mts\"",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.7",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}
