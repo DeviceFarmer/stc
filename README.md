@@ -108,7 +108,8 @@ Press Ctrl+C to close the tunnel. Use **Stop Using** in STF to end the
 reservation. Run `stc auth logout` to clear the saved profile.
 
 Terminal output uses color unless `NO_COLOR` is set. Redirected `adb list`
-output is tab-separated. For scripted connections, see `stc adb connect --help`.
+output is tab-separated and includes the column headers even when the list is
+empty. For scripted connections, see `stc adb connect --help`.
 
 ## Development
 

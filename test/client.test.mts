@@ -9,7 +9,7 @@ import {createRequire, syncBuiltinESMExports} from 'node:module'
 import net from 'node:net'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {after, before, describe, it} from 'node:test'
+import {after, before, describe, it, type TestContext} from 'node:test'
 import WebSocket, {WebSocketServer} from 'ws'
 import {connectTunnel, listAdbDevices} from '../src/client.mts'
 import type {ConnectTunnelOptions, TunnelConnection} from '../src/client.mts'
@@ -54,6 +54,8 @@ async function fixture(options: {
   deviceList?: unknown
   sessionError?: {status: number, payload: unknown}
   expectedFingerprints?: string[]
+  startupConfirmation?: true
+  startupError?: boolean
 } = {}) {
   const calls: Array<{method: string, url: string, authorization: string}> = []
   const sockets: net.Socket[] = []
@@ -79,10 +81,18 @@ async function fixture(options: {
       response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify(options.deviceList))
       return
     }
+    if (request.url === '/adb-tunnel/v1/sessions/session1/ready') {
+      assert.equal(request.headers.authorization, `Bearer ${controlToken}`)
+      assert.equal(streamReady, true)
+      assert.ok(adbCalls.some(args => args[4] === 'connect'))
+      response.writeHead(options.startupError ? 409 : 200, {'Content-Type': 'application/json'})
+        .end(JSON.stringify({ready: !options.startupError}))
+      return
+    }
     let body = ''
     request.on('data', chunk => { body += chunk })
     request.on('end', () => {
-      assert.deepEqual(JSON.parse(body), {serial: 'PHONE',
+      assert.deepEqual(JSON.parse(body), {serial: 'PHONE', startupConfirmation: true,
         ...(options.expectedFingerprints ? {adbKeyFingerprints: options.expectedFingerprints} : {})})
       if (options.sessionError) {
         response.writeHead(options.sessionError.status, {'Content-Type': 'application/json'})
@@ -94,7 +104,8 @@ async function fixture(options: {
       response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
         id: 'session1', serial: 'PHONE', websocketUrl, ticket: streamTicket,
         controlToken, expiresAt: new Date(Date.now() + (options.ticketMs ?? 60000)).toISOString(),
-        sessionExpiresAt: new Date(Date.now() + (options.sessionMs ?? 3600000)).toISOString()
+        sessionExpiresAt: new Date(Date.now() + (options.sessionMs ?? 3600000)).toISOString(),
+        ...(options.startupConfirmation ? {startupConfirmation: true} : {})
       }))
     })
   }
@@ -154,7 +165,63 @@ async function fixture(options: {
   }
 }
 
+async function writeSdk(parent: string, connectResult: 'connected' | 'already connected' = 'connected') {
+  const adb = join(parent, 'adb')
+  await writeFile(adb, `#!/bin/sh
+if [ "$1" = version ]; then
+  printf 'version\\n' >> "$0.calls"
+  printf 'Android Debug Bridge version 1.0.41\\n'
+else
+  printf '%s %s\\n' "$5" "$6" >> "$0.calls"
+  if [ "$5" = connect ]; then
+    printf '${connectResult} to %s\\n' "$6"
+  fi
+fi
+`, {mode: 0o700})
+  return adb
+}
+
+function mockAdbServer(t: TestContext, devices: () => string | Promise<string>) {
+  const createConnection = net.createConnection
+  t.mock.method(net, 'createConnection', (...args: unknown[]) => {
+    const address = args[0] as net.NetConnectOpts | undefined
+    if (!address || !('port' in address) || address.port !== 5037) {
+      return Reflect.apply(createConnection, net, args)
+    }
+    const socket = new net.Socket()
+    t.mock.method(socket, 'write', (request: string) => {
+      const service = request.slice(4)
+      assert.equal(parseInt(request.slice(0, 4), 16), service.length)
+      assert.ok(service === 'host:version' || service === 'host:devices-l')
+      void Promise.resolve(service === 'host:version' ? '0029' : devices()).then(payload => {
+        const size = Buffer.byteLength(payload).toString(16).padStart(4, '0')
+        socket.emit('data', Buffer.from(`OKAY${size}${payload}`))
+      }, error => socket.emit('error', error))
+      return true
+    })
+    process.nextTick(() => socket.emit('connect'))
+    return socket
+  })
+}
+
 describe('STF ADB device list client', () => {
+  it('handles device lists larger than 64 KiB with a bounded response size', async () => {
+    const devices = Array.from({length: 1600}, (_, index) => ({
+      serial: `PHONE-${index}`, name: 'Android development device', state: 'available'
+    }))
+    assert.ok(Buffer.byteLength(JSON.stringify(devices)) > 65536)
+    const server = await fixture({deviceList: {devices}})
+    const oversized = await fixture({deviceList: {devices, extra: ' '.repeat(1024 * 1024)}})
+    try {
+      assert.deepEqual(await listAdbDevices({server: server.clientOptions.server, token: accessToken}), devices)
+      await assert.rejects(listAdbDevices({server: oversized.clientOptions.server, token: accessToken}),
+        /Invalid STF gateway response/)
+    }
+    finally {
+      await Promise.all([server.close(), oversized.close()])
+    }
+  })
+
   it('uses verified HTTPS and emits only printable device details', async () => {
     const server = await fixture({tls: 'valid', deviceList: {devices: [
       {serial: 'PHONE', name: 'Galaxy\nFold\x1b', ignoredToken: accessToken, state: 'available'},
@@ -200,6 +267,145 @@ describe('STF ADB device list client', () => {
 })
 
 describe('STF ADB tunnel client', () => {
+  it('finds adb in PATH after unusable SDK paths and prefers valid SDK or explicit paths',
+    {skip: process.platform === 'win32'}, async t => {
+      const home = await mkdtemp(join(directory, 'sdk-path-'))
+      const pathAdb = await writeSdk(home)
+      const installedSdk = join(home, 'sdk')
+      const sdkBin = join(installedSdk, 'platform-tools')
+      await mkdir(sdkBin, {recursive: true})
+      const sdkAdb = await writeSdk(sdkBin)
+      const server = await fixture({sessionError: {status: 409, payload: {code: 'device_busy'}}})
+      const login = {server: server.clientOptions.server, token: accessToken, serial: 'PHONE'}
+      const previous = {...process.env}
+      const os = createRequire(import.meta.url)('node:os') as typeof import('node:os')
+      const homedir = t.mock.method(os, 'homedir', () => home)
+      syncBuiltinESMExports()
+      mockAdbServer(t, () => '')
+      try {
+        process.env.PATH = home
+        process.env.ANDROID_SDK_ROOT = join(home, 'missing-sdk')
+        delete process.env.ANDROID_HOME
+        await assert.rejects(connectTunnel(login), /Android device is busy/)
+        assert.equal(await readFile(`${pathAdb}.calls`, 'utf8'), 'version\n')
+
+        process.env.ANDROID_HOME = installedSdk
+        await assert.rejects(connectTunnel(login), /Android device is busy/)
+        assert.equal(await readFile(`${sdkAdb}.calls`, 'utf8'), 'version\n')
+        await assert.rejects(connectTunnel({...login, adb: pathAdb}), /Android device is busy/)
+        assert.equal(await readFile(`${pathAdb}.calls`, 'utf8'), 'version\nversion\n')
+        await assert.rejects(connectTunnel({...login, adb: join(home, 'missing-adb')}), /Select the Android Studio SDK/)
+        assert.equal(server.calls.length, 3)
+      }
+      finally {
+        for (const key of ['PATH', 'ANDROID_SDK_ROOT', 'ANDROID_HOME']) {
+          if (previous[key] === undefined) delete process.env[key]
+          else process.env[key] = previous[key]
+        }
+        homedir.mock.restore()
+        syncBuiltinESMExports()
+        await server.close()
+      }
+    })
+
+  it('leaves a pre-existing endpoint alone when the SDK daemon already lists it',
+    {skip: process.platform === 'win32'}, async t => {
+      const probe = net.createServer().listen(0, '127.0.0.1')
+      await once(probe, 'listening')
+      const {port} = probe.address() as net.AddressInfo
+      await new Promise<void>(resolve => probe.close(() => resolve()))
+      const server = await fixture({startupConfirmation: true})
+      const adb = await writeSdk(await mkdtemp(join(directory, 'sdk-existing-')))
+      mockAdbServer(t, () => `127.0.0.1:${port}\tdevice transport_id:7\n`)
+      try {
+        await assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE', token: accessToken,
+          adb, localPort: port}), /Local SDK adb already uses this endpoint/)
+        assert.equal(await readFile(`${adb}.calls`, 'utf8'), 'version\n')
+        assert.deepEqual(server.calls.map(call => call.method), ['POST', 'DELETE'])
+      }
+      finally {
+        await server.close()
+      }
+    })
+
+  it('does not disconnect an endpoint taken between preflight and the SDK connect',
+    {skip: process.platform === 'win32'}, async t => {
+      const server = await fixture({startupConfirmation: true})
+      const adb = await writeSdk(await mkdtemp(join(directory, 'sdk-racing-')), 'already connected')
+      mockAdbServer(t, () => '')
+      try {
+        await assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE', token: accessToken,
+          adb}), /Local SDK adb already uses this endpoint/)
+        assert.match(await readFile(`${adb}.calls`, 'utf8'), /^version\nconnect 127\.0\.0\.1:\d+\n$/)
+        assert.deepEqual(server.calls.map(call => call.method), ['POST', 'DELETE'])
+      }
+      finally {
+        await server.close()
+      }
+    })
+
+  for (const replace of [false, true]) {
+    it(`disconnects only the captured SDK transport (transport replaced: ${replace})`,
+      {skip: process.platform === 'win32'}, async t => {
+        const server = await fixture()
+        const adb = await writeSdk(await mkdtemp(join(directory, 'sdk-transport-')))
+        let currentTransportId = 7
+        let local: net.Socket | undefined
+        mockAdbServer(t, async () => {
+          const commands = await readFile(`${adb}.calls`, 'utf8')
+          const port = /^connect 127\.0\.0\.1:(\d+)$/m.exec(commands)?.[1]
+          if (!port || local?.destroyed) return ''
+          if (!local) {
+            local = net.createConnection({host: '127.0.0.1', port: Number(port)})
+            local.on('error', () => {})
+            await once(local, 'connect')
+          }
+          return `127.0.0.1:${port}\tdevice transport_id:${currentTransportId}\n`
+        })
+        let tunnel: TunnelConnection | undefined
+        try {
+          tunnel = await connectTunnel({server: server.clientOptions.server, serial: 'PHONE', token: accessToken, adb})
+          if (replace) currentTransportId++
+          const disconnected = once(local!, 'close')
+          await tunnel.close()
+          await disconnected
+          const commands = (await readFile(`${adb}.calls`, 'utf8')).trimEnd().split('\n')
+          assert.deepEqual(commands, ['version', `connect ${tunnel.endpoint}`,
+            ...(replace ? [] : [`disconnect ${tunnel.endpoint}`])])
+        }
+        finally {
+          local?.destroy()
+          await server.close(tunnel)
+        }
+      })
+  }
+
+  it('confirms startup only after the SDK connects, with the session control credential', async () => {
+    const server = await fixture({startupConfirmation: true})
+    let tunnel: TunnelConnection | undefined
+    try {
+      tunnel = await connectTunnel(server.clientOptions)
+      assert.deepEqual(server.calls.map(({method, url}) => [method, url]), [
+        ['POST', '/adb-tunnel/v1/sessions'], ['POST', '/adb-tunnel/v1/sessions/session1/ready']
+      ])
+    }
+    finally {
+      await server.close(tunnel)
+    }
+  })
+
+  it('closes the tunnel when the startup acknowledgement fails', async () => {
+    const server = await fixture({startupConfirmation: true, startupError: true})
+    try {
+      await assert.rejects(connectTunnel(server.clientOptions), /HTTP 409/)
+      assert.equal(server.calls.at(-1)?.method, 'DELETE')
+      assert.equal(server.adbCalls.at(-1)?.[4], 'disconnect')
+    }
+    finally {
+      await server.close()
+    }
+  })
+
   it('uses fixed diagnostics for gateway key errors and hides unknown response details', async () => {
     for (const [code, message] of [
       ['adb_key_missing', /no registered ADB key.*Settings.*ADB Keys/],
@@ -357,10 +563,22 @@ fi
       await waitUntil(() => server.localReceived.length > 0)
       assert.deepEqual(Buffer.concat(server.received), packet)
       assert.deepEqual(Buffer.concat(server.localReceived), packet)
+      const port = Number(tunnel.endpoint.split(':')[1])
+      const duplicate = net.createServer()
+      try {
+        duplicate.listen(port, '127.0.0.1')
+        await assert.rejects(once(duplicate, 'listening'), {code: 'EADDRINUSE'})
+      }
+      finally {
+        duplicate.close()
+      }
       const extra = net.createConnection({host: '127.0.0.1',
-        port: Number(tunnel.endpoint.split(':')[1])})
-      await assert.rejects(once(extra, 'connect'))
-      extra.destroy()
+        port})
+      await new Promise<void>(resolve => {
+        extra.on('error', () => {})
+        extra.once('close', () => resolve())
+      })
+      assert.equal(extra.bytesRead, 0)
       await tunnel.close()
       await tunnel.closed
       assert.deepEqual(server.adbCalls.map(args => args.slice(4)), [

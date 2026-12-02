@@ -12,10 +12,12 @@ const execFileAsync = promisify(execFile)
 const packagePath = fileURLToPath(new URL('..', import.meta.url))
 const stc = join(packagePath, 'src', 'stc.mts')
 const secret = 'namespace-test-token-must-not-appear'
+// Some supported Node versions warn when these subprocess tests run the TypeScript sources.
+const disableTypeStrippingWarning = '--disable-warning=ExperimentalWarning'
 
 async function command(entry: string, args: string[]) {
   try {
-    const result = await execFileAsync(process.execPath, [entry, ...args], {
+    const result = await execFileAsync(process.execPath, [disableTypeStrippingWarning, entry, ...args], {
       timeout: 5000,
       env: {...process.env, STF_ACCESS_TOKEN: secret},
       maxBuffer: 131072
@@ -69,8 +71,8 @@ describe('STF CLI command namespace', () => {
     }
   })
 
-  it('imports the CLI without starting it and passes only the explicit main arguments', async () => {
-    const {stdout, stderr} = await execFileAsync(process.execPath, ['--input-type=module', '--eval',
+  it('imports the command module without running the bin entry point', async () => {
+    const {stdout, stderr} = await execFileAsync(process.execPath, [disableTypeStrippingWarning, '--input-type=module', '--eval',
       `process.argv = ['node', 'ignored', '${secret}'];
        const cli = await import(${JSON.stringify(new URL('../src/cli.mts', import.meta.url).href)});
        process.stdout.write('IMPORTED_ONLY\\n');
@@ -121,8 +123,10 @@ describe('STF CLI command namespace', () => {
         output.push(message)
       }
     }
-    await main(['adb', 'list'], dependencies)
+    await main(['adb', 'list'], {...dependencies, stdout: {isTTY: true}})
     assert.match(output[0]!, /No devices are available for ADB/)
+    await main(['adb', 'list'], dependencies)
+    assert.equal(output[1], 'SERIAL\tDEVICE\tSTATUS\n')
     await assert.rejects(main(['adb', 'list'], {
       ...dependencies,
       readLogin: async () => {

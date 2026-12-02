@@ -1,12 +1,12 @@
 import {execFile} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {constants} from 'node:fs'
-import {access, open, readFile} from 'node:fs/promises'
+import {access, open, readFile, stat} from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import {homedir} from 'node:os'
-import {join} from 'node:path'
+import {delimiter, join, resolve} from 'node:path'
 import {promisify} from 'node:util'
 import WebSocket from 'ws'
 import {originUrl} from './types.mts'
@@ -14,6 +14,7 @@ import type {AdbDevice, GatewaySession} from './types.mts'
 
 const execFileAsync = promisify(execFile)
 const maxBufferedBytes = 1024 * 1024
+const maxDeviceListBytes = 1024 * 1024
 const localAdbArgs = ['-H', '127.0.0.1', '-P', '5037']
 const registerAdbKey = 'Add the public key (usually ~/.android/adbkey.pub) in STF Settings > Keys > ADB Keys.'
 const gatewayErrors = new Map([
@@ -28,6 +29,12 @@ const gatewayErrors = new Map([
 class AdbAuthenticationError extends Error {
   constructor() {
     super(`SDK adb could not authenticate to the device. ${registerAdbKey}`)
+  }
+}
+
+class AdbEndpointInUseError extends Error {
+  constructor() {
+    super('Local SDK adb already uses this endpoint. Choose another --local-port or let stc choose one.')
   }
 }
 
@@ -134,7 +141,8 @@ function requestJson(
         reject(rejected())
         return
       }
-      const limit = success ? 65536 : 4096
+      const successLimit = method === 'GET' ? maxDeviceListBytes : 65536
+      const limit = success ? successLimit : 4096
       let received = 0
       const chunks: Buffer[] = []
       response.on('data', (chunk: Buffer) => {
@@ -221,6 +229,7 @@ function validateSession(value: unknown, server: URL, serial: string): GatewaySe
     }
   }
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(session.id) || session.serial !== serial ||
+      (session.startupConfirmation !== undefined && session.startupConfirmation !== true) ||
       !Number.isFinite(Date.parse(session.expiresAt)) ||
       Date.parse(session.expiresAt) <= Date.now() ||
       !Number.isFinite(Date.parse(session.sessionExpiresAt)) ||
@@ -246,24 +255,27 @@ function validateSession(value: unknown, server: URL, serial: string): GatewaySe
 
 async function resolveAdb(explicit?: string): Promise<string> {
   const name = process.platform === 'win32' ? 'adb.exe' : 'adb'
-  const sdk = process.env.ANDROID_SDK_ROOT || process.env.ANDROID_HOME
-  let candidate = explicit
-  if (!candidate && sdk) {
-    candidate = join(sdk, 'platform-tools', name)
+  const platformSdk = process.platform === 'darwin' ? join(homedir(), 'Library', 'Android', 'sdk') :
+    process.platform === 'win32' ? join(process.env.LOCALAPPDATA || homedir(), 'Android', 'Sdk') :
+      join(homedir(), 'Android', 'Sdk')
+  const sdkLocations = [process.env.ANDROID_SDK_ROOT, process.env.ANDROID_HOME, platformSdk]
+    .filter((directory): directory is string => Boolean(directory))
+    .map(directory => join(directory, 'platform-tools', name))
+  const pathLocations = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+    .map(directory => join(directory, name))
+  const candidates = explicit ? [explicit] : [...sdkLocations, ...pathLocations]
+  for (const candidate of candidates) {
+    const executable = resolve(candidate)
+    try {
+      if (!(await stat(executable)).isFile()) continue
+      await access(executable, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
+      return executable
+    }
+    catch {
+      // Check the next configured SDK or PATH directory.
+    }
   }
-  if (!candidate) {
-    const platformSdk = process.platform === 'darwin' ? join(homedir(), 'Library', 'Android', 'sdk') :
-      process.platform === 'win32' ? join(process.env.LOCALAPPDATA || homedir(), 'Android', 'Sdk') :
-        join(homedir(), 'Android', 'Sdk')
-    candidate = join(platformSdk, 'platform-tools', name)
-  }
-  try {
-    await access(candidate, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
-  }
-  catch {
-    throw new Error('Select the Android Studio SDK executable with --adb')
-  }
-  return candidate
+  throw new Error('Select the Android Studio SDK executable with --adb')
 }
 
 function adbEnvironment(): NodeJS.ProcessEnv {
@@ -275,12 +287,12 @@ function adbEnvironment(): NodeJS.ProcessEnv {
   return env
 }
 
-async function localServerVersion(): Promise<number | undefined> {
+async function localServerQuery(service: 'host:version' | 'host:devices-l'): Promise<string | undefined> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({host: '127.0.0.1', port: 5037})
     let data = Buffer.alloc(0)
     let done = false
-    const finish = (error?: Error, version?: number) => {
+    const finish = (error?: Error, result?: string) => {
       if (done) {
         return
       }
@@ -290,11 +302,11 @@ async function localServerVersion(): Promise<number | undefined> {
         reject(error)
       }
       else {
-        resolve(version)
+        resolve(result)
       }
     }
     socket.setTimeout(2000, () => finish(new Error('Cannot inspect the local ADB server')))
-    socket.once('connect', () => socket.write('000chost:version'))
+    socket.once('connect', () => socket.write(`${service.length.toString(16).padStart(4, '0')}${service}`))
     socket.once('error', (error: NodeJS.ErrnoException) => {
       finish(error.code === 'ECONNREFUSED' ? undefined :
         new Error('Cannot inspect the local ADB server'))
@@ -306,25 +318,38 @@ async function localServerVersion(): Promise<number | undefined> {
     })
     socket.on('data', (chunk: Buffer) => {
       data = Buffer.concat([data, chunk])
-      if (data.length > 1024 || (data.length >= 4 && data.subarray(0, 4).toString() !== 'OKAY')) {
+      if (data.length > 65535 + 8 || (data.length >= 4 && data.subarray(0, 4).toString() !== 'OKAY')) {
         finish(new Error('Cannot inspect the local ADB server'))
         return
       }
       if (data.length >= 8) {
         const sizeText = data.subarray(4, 8).toString()
-        const size = /^[a-f0-9]{4}$/i.test(sizeText) ? parseInt(sizeText, 16) : 0
-        if (!size || size > 16) {
+        if (!/^[a-f0-9]{4}$/i.test(sizeText)) {
           finish(new Error('Cannot inspect the local ADB server'))
           return
         }
+        const size = parseInt(sizeText, 16)
         if (data.length >= 8 + size) {
-          const text = data.subarray(8, 8 + size).toString()
-          finish(/^[a-f0-9]+$/i.test(text) ? undefined :
-            new Error('Cannot inspect the local ADB server'), parseInt(text, 16))
+          finish(undefined, data.subarray(8, 8 + size).toString())
         }
       }
     })
   })
+}
+
+async function localServerVersion(): Promise<number | undefined> {
+  const result = await localServerQuery('host:version')
+  if (result === undefined) return
+  if (!/^[a-f0-9]{1,16}$/i.test(result)) throw new Error('Cannot inspect the local ADB server')
+  return parseInt(result, 16)
+}
+
+async function localAdbTransport(endpoint: string): Promise<{id?: string} | undefined> {
+  const devices = await localServerQuery('host:devices-l')
+  const transport = devices?.split('\n').find(line => line.split(/\s/, 1)[0] === endpoint)
+  if (!transport) return
+  const id = /(?:^|\s)transport_id:(\d+)(?:\s|$)/.exec(transport)?.[1]
+  return id === undefined ? {} : {id}
 }
 
 async function adbKeyFingerprint(env: NodeJS.ProcessEnv): Promise<string | undefined> {
@@ -380,18 +405,24 @@ async function sdkRunner(
     throw new Error('ADB server version differs; use --adb from the Android Studio SDK')
   }
   const fingerprint = serverVersion === undefined ? await adbKeyFingerprint(env) : undefined
+  let transportId: string | undefined
   const runAdb = async (args: string[]) => {
     const connecting = args[localAdbArgs.length] === 'connect'
     if (connecting) cancelled(connectSignal)
+    else if (transportId === undefined) return
     const currentVersion = await localServerVersion()
     if (connecting) cancelled(connectSignal)
     if (currentVersion !== undefined && currentVersion !== Number(version[1])) {
       throw new Error('ADB server version differs; use --adb from the Android Studio SDK')
     }
-    if (args[localAdbArgs.length] === 'disconnect' && currentVersion === undefined) {
+    const endpoint = args[localAdbArgs.length + 1]!
+    if (connecting) {
+      if (await localAdbTransport(endpoint)) throw new AdbEndpointInUseError()
+      cancelled(connectSignal)
+    }
+    else if (currentVersion === undefined || (await localAdbTransport(endpoint))?.id !== transportId) {
       return
     }
-    const endpoint = args[localAdbArgs.length + 1]
     let output: string
     try {
       const result = await execFileAsync(adb, args, {
@@ -415,9 +446,11 @@ async function sdkRunner(
     if (connecting) {
       const lines = output.split(/\r?\n/)
       if (lines.includes(`failed to authenticate to ${endpoint}`)) throw new AdbAuthenticationError()
-      if (!lines.includes(`connected to ${endpoint}`) && !lines.includes(`already connected to ${endpoint}`)) {
+      if (lines.includes(`already connected to ${endpoint}`)) throw new AdbEndpointInUseError()
+      if (!lines.includes(`connected to ${endpoint}`)) {
         throw new Error('SDK adb could not complete the requested connection')
       }
+      transportId = (await localAdbTransport(endpoint))?.id
     }
   }
   return {runAdb, adbKeyFingerprints: fingerprint ? [fingerprint] : []}
@@ -451,7 +484,7 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
   const sessionsUrl = new URL('/adb-tunnel/v1/sessions', server)
   const response = await requestJson(
     sessionsUrl, 'POST', token,
-    {serial: options.serial, ...(adbKeyFingerprints.length ? {adbKeyFingerprints} : {})},
+    {serial: options.serial, startupConfirmation: true, ...(adbKeyFingerprints.length ? {adbKeyFingerprints} : {})},
     ca, timeout, options.signal
   )
   let session: GatewaySession
@@ -494,8 +527,8 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
     connectAbort.abort()
     clearTimeout(expiry)
     options.signal?.removeEventListener('abort', onAbort)
-    local?.destroy()
-    listener?.close()
+    // Keep the accepted SDK transport visible until the fenced disconnect has run.
+    local?.pause()
     ws?.terminate()
     cleanup = (async () => {
       if (adbConnect) {
@@ -505,6 +538,8 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
         await withTimeout(Promise.resolve().then(() =>
           runAdb([...localAdbArgs, 'disconnect', endpoint])), 5000).catch(() => {})
       }
+      local?.destroy()
+      listener?.close()
       await requestJson(controlUrl, 'DELETE', session.controlToken, undefined, ca, 5000)
         .catch(() => {})
       if (error) {
@@ -592,7 +627,6 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
         return
       }
       local = socket
-      listener?.close()
       socket.setNoDelay(true)
       socket.setKeepAlive(true, 10000)
       socket.pause()
@@ -653,11 +687,16 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
     })
     await withTimeout(Promise.race([
       adbConnect.catch(error => {
-        if (error instanceof AdbAuthenticationError) throw error
+        if (error instanceof AdbAuthenticationError || error instanceof AdbEndpointInUseError) throw error
         throw new Error('SDK adb could not connect to the device')
       }).then(() => accepted),
       closed.then(() => { throw new Error('STF tunnel closed during connection') })
     ]), timeout)
+    if (session.startupConfirmation === true) {
+      const acknowledgement = await requestJson(new URL(`${controlUrl.pathname}/ready`, server),
+        'POST', session.controlToken, undefined, ca, timeout, connectSignal) as {ready?: unknown} | null
+      if (acknowledgement?.ready !== true) throw new Error('STF gateway did not confirm the ADB connection')
+    }
     if (finished) {
       await closed
       throw new Error('STF tunnel closed during connection')

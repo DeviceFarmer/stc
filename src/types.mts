@@ -12,6 +12,7 @@ export interface GatewaySession {
   controlToken: string
   expiresAt: string
   sessionExpiresAt: string
+  startupConfirmation?: true
 }
 
 export function originUrl(value: string, label: string): URL {

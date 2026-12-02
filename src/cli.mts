@@ -118,7 +118,7 @@ export async function main(argv: string[], dependencies = cliDependencies): Prom
   if (command === 'list') {
     const {server, token} = await dependencies.readLogin()
     const devices = await dependencies.listAdbDevices({server, token, ...ca})
-    if (!devices.length) {
+    if (!devices.length && stdout?.isTTY) {
       print(`${style('yellow', 'No devices are available for ADB.')} Check device availability in STF and try again.\n`)
       return
     }
