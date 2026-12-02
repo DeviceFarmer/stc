@@ -7,10 +7,8 @@ authenticated tunnel to it through the server's ADB gateway and runs
 `adb connect` on a local port, so `adb`, Android Studio and other tools see the
 device as if it were plugged in.
 
-> **Status:** work in progress. The CLI is moving here from
-> [DeviceFarmer/stf#1193](https://github.com/DeviceFarmer/stf/pull/1193), which
-> also adds the ADB gateway to STF. Nothing is published to npm yet; until then
-> this repository only has a placeholder that prints its version.
+The STF deployment must include the authenticated ADB gateway.
+[Gateway changes and deployment testing](https://github.com/DeviceFarmer/stf/pull/1193)
 
 ## Install
 
@@ -20,7 +18,34 @@ After the first release:
 npm install --global @devicefarmer/stc
 ```
 
-You need Node.js 22.18 or newer and `adb` on your `PATH`.
+You need Node.js 22.18 or newer and Android SDK Platform-Tools. Sign-in and
+the saved profile use macOS Keychain. Put `adb` on your `PATH` or pass its
+absolute path with `--adb` when connecting.
+
+## Connect a device
+
+Create an STF access token in your account settings and paste it at the hidden
+prompt. Replace the example origin with the HTTPS origin of your farm.
+If you used a prototype build with its own Keychain entry, sign in once to
+save a profile for this CLI.
+
+```sh
+stc auth login --server https://stf.example.com
+stc auth status
+stc adb list
+stc adb connect DEVICE_SERIAL
+```
+
+`stc adb list` shows available devices and devices reserved by your account.
+Register your public ADB key (usually `~/.android/adbkey.pub`) in STF under
+**Settings → Keys → ADB Keys**. Connecting reserves an available device and
+prints a local `127.0.0.1:PORT` endpoint. Keep `stc` running while you use
+`adb -s 127.0.0.1:PORT` in another terminal. Press Ctrl+C to close the tunnel.
+Use **Stop Using** in STF to release the reservation. Run `stc auth logout`
+to clear the saved profile.
+
+Terminal output uses color unless `NO_COLOR` is set. Redirected `adb list`
+output is tab-separated. For scripted connections, see `stc adb connect --help`.
 
 ## Development
 
@@ -30,12 +55,15 @@ npm run lint
 npm run typecheck
 npm test
 npm run build
+node dist/stc.mjs --help
 ```
 
 The sources are TypeScript (`src/*.mts`), which Node runs directly, so the tests
 need no build step. The npm package ships the compiled JavaScript from `dist/`
 instead, because Node does not strip types from files under `node_modules`.
-CI installs the packed tarball and runs `stc --version` to check that.
+CI installs the packed tarball and runs the installed CLI to check its entry
+point and command help. Run `.github/scripts/check-package.sh` after building
+to reproduce that check locally.
 
 ## Releasing
 
