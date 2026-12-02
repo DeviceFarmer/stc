@@ -7,15 +7,29 @@ on:
         description: 'Version already bumped on the default branch, without the v prefix (e.g. 0.1.0)'
         required: true
         type: string
+      publication:
+        description: 'Publish through OIDC or record a version already published to npm'
+        default: oidc
+        type: choice
+        options:
+          - oidc
+          - already-published
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: stc-release-${{ inputs.version }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Release
+  npm:
+    name: Verify the npm release
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,92 +39,65 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Check the version is releasable
+      - name: Check release inputs and npm availability
         env:
           VERSION: ${{ inputs.version }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUBLICATION: ${{ inputs.publication }}
         run: |
           set -euo pipefail
 
-          # release/v* satisfies the version check below by construction, so
-          # without this the branch could be tagged and published unmerged.
-          if [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
+          if [[ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
             echo "::error::run this on $DEFAULT_BRANCH, not $GITHUB_REF_NAME"
             exit 1
           fi
 
-          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::$VERSION is not a three part version like 0.1.0, with no v prefix"
             exit 1
           fi
 
-          # Prepare release bumps package.json and Release tags what it produced,
-          # so equality is the precondition here rather than an increase.
           CURRENT=$(node -p 'require("./package.json").version')
           PACKAGE=$(node -p 'require("./package.json").name')
-          if [ "$CURRENT" != "$VERSION" ]; then
+          if [[ "$CURRENT" != "$VERSION" ]]; then
             echo "::error::package.json is at $CURRENT, so the $VERSION bump has not merged yet"
             exit 1
           fi
 
-          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-            echo "::error::tag v$VERSION already exists"
+          TAG_COMMIT=$(git rev-parse -q --verify "refs/tags/v$VERSION^{commit}" || true)
+          if [[ -n "$TAG_COMMIT" && "$TAG_COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "::error::tag v$VERSION points to a different commit"
             exit 1
           fi
 
-          if npm view "$PACKAGE@$VERSION" version >/dev/null 2>&1; then
-            echo "::error::$PACKAGE@$VERSION is already published to npm"
-            exit 1
+          if [[ "$PUBLICATION" == already-published ]]; then
+            if ! npm view "$PACKAGE@$VERSION" version; then
+              echo "::error::$PACKAGE@$VERSION must already be published to npm"
+              exit 1
+            fi
+          else
+            if ! npm view "$PACKAGE" version >/dev/null; then
+              echo "::error::Could not confirm an existing npm package. For the first release, follow the README's first-publish steps."
+              exit 1
+            fi
+            if npm view "$PACKAGE@$VERSION" version >/dev/null 2>&1; then
+              echo "::error::$PACKAGE@$VERSION is already on npm. Select already-published to record its GitHub release."
+              exit 1
+            fi
           fi
 
-      - name: Read the release notes back out of the changelog
+      - name: Extract release notes
         env:
           VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          node .github/scripts/changelog.mts --extract CHANGELOG.md "$VERSION" > notes.md
-          cat notes.md
+        run: node .github/scripts/changelog.mts --extract CHANGELOG.md "$VERSION" > /dev/null
 
-      - name: Tag and publish
-        env:
-          VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git tag "v$VERSION"
-          git push origin "v$VERSION"
-
-          gh release create "v$VERSION" --title "v$VERSION" --notes-file notes.md
-
-  npm:
-    name: Publish to npm
-    needs: release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: v${{ inputs.version }}
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-
-      - name: Take npm to a version that can publish with OIDC
+      - name: Install npm with OIDC support
+        if: inputs.publication == 'oidc'
         run: npm install -g npm@^11.5.1
 
       - name: Install
         run: npm ci --no-audit --no-fund
 
-      # npm 7 and later no longer run the prepublish script on publish, so the
-      # build and the tests run here explicitly. prepublishOnly repeats them on
-      # npm publish, which also covers a publish from a laptop.
       - name: Build
         run: npm run build
 
@@ -120,5 +107,44 @@ jobs:
       - name: Install the package and run it
         run: .github/scripts/check-package.sh
 
-      - name: Publish
+      - name: Publish to npm
+        if: inputs.publication == 'oidc'
         run: npm publish --access public
+
+  release:
+    name: Record the GitHub release
+    needs: npm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Tag the published version and create the release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          node .github/scripts/changelog.mts --extract CHANGELOG.md "$VERSION" > notes.md
+          TAG="v$VERSION"
+          TAG_COMMIT=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || true)
+          if [[ -z "$TAG_COMMIT" ]]; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+          elif [[ "$TAG_COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "::error::tag $TAG points to a different commit"
+            exit 1
+          fi
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file notes.md
+          fi

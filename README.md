@@ -134,16 +134,34 @@ runs the installed CLI. See [Contributing](CONTRIBUTING.md) for pull requests.
 
 ## Releasing
 
-As in the other DeviceFarmer packages:
-
 1. Run [**Prepare release**](.github/workflows/prepare-release.yml) with the new
    version, without a `v` prefix.
 2. Open the pull request it suggests, label it `ignore-for-release`, and merge
    it once the checks pass.
-3. Run [**Release**](.github/workflows/release.yml) on the default branch with
-   the same version. It tags the commit, creates the GitHub release from
-   [`CHANGELOG.md`](CHANGELOG.md), and publishes to npm using trusted
-   publishing (OIDC).
+
+For the first release, one of the npm organization maintainers publishes from
+the merged release commit. Sign in to npm with an account that can publish
+under the `@devicefarmer` scope, then build, verify, and publish the package.
+
+```sh
+npm ci
+npm test
+npm run build
+.github/scripts/check-package.sh
+npm publish --access public
+```
+
+After npm lists the version, run [**Release**](.github/workflows/release.yml) on
+the default branch with the same version and select `already-published`. The
+workflow verifies the npm version before tagging the commit and creating the
+GitHub release from [`CHANGELOG.md`](CHANGELOG.md).
+
+For later releases, configure the [npm trusted publisher](https://docs.npmjs.com/trusted-publishers/)
+for `DeviceFarmer/stc` and `release.yml` with permission for `npm publish`.
+Run **Release** with the default `oidc` mode. It builds, tests, and publishes to
+npm before creating the tag and GitHub release. If npm publication succeeded
+and only the GitHub step needs retrying, rerun the failed job or use
+`already-published` on the same release commit.
 
 ## License
 
