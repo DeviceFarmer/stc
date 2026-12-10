@@ -49,6 +49,7 @@ async function fixture(options: {
   redirect?: boolean
   streamUrl?: (origin: string) => string
   onStream?: (stream: WebSocket) => void
+  autoPong?: boolean
   ticketMs?: number
   sessionMs?: number
   gatewayClockOffsetMs?: number
@@ -60,7 +61,7 @@ async function fixture(options: {
 } = {}) {
   const calls: Array<{method: string, url: string, authorization: string}> = []
   const sockets: net.Socket[] = []
-  const streams = new WebSocketServer({noServer: true})
+  const streams = new WebSocketServer({noServer: true, autoPong: options.autoPong ?? true})
   const adbCalls: string[][] = []
   const received: Buffer[] = []
   const localReceived: Buffer[] = []
@@ -179,6 +180,7 @@ if [ "$1" = version ]; then
   printf 'version\\n' >> "$0.calls"
   printf 'Android Debug Bridge version 1.0.41\\n'
 else
+  printf '%s\\n' "$2" >> "$0.hosts"
   printf '%s %s\\n' "$5" "$6" >> "$0.calls"
   if [ "$5" = connect ]; then
     printf '${connectResult} to %s\\n' "$6"
@@ -188,7 +190,8 @@ fi
   return adb
 }
 
-function mockAdbServer(t: TestContext, devices: () => string | Promise<string>) {
+function mockAdbServer(t: TestContext, devices: () => string | Promise<string>,
+  {host = '127.0.0.1', version = '0029'} = {}) {
   const createConnection = net.createConnection
   t.mock.method(net, 'createConnection', (...args: unknown[]) => {
     const address = args[0] as net.NetConnectOpts | undefined
@@ -196,11 +199,15 @@ function mockAdbServer(t: TestContext, devices: () => string | Promise<string>) 
       return Reflect.apply(createConnection, net, args)
     }
     const socket = new net.Socket()
+    if (address.host !== host) {
+      process.nextTick(() => socket.emit('error', Object.assign(new Error('fixture'), {code: 'ECONNREFUSED'})))
+      return socket
+    }
     t.mock.method(socket, 'write', (request: string) => {
       const service = request.slice(4)
       assert.equal(parseInt(request.slice(0, 4), 16), service.length)
       assert.ok(service === 'host:version' || service === 'host:devices-l')
-      void Promise.resolve(service === 'host:version' ? '0029' : devices()).then(payload => {
+      void Promise.resolve(service === 'host:version' ? version : devices()).then(payload => {
         const size = Buffer.byteLength(payload).toString(16).padStart(4, '0')
         socket.emit('data', Buffer.from(`OKAY${size}${payload}`))
       }, error => socket.emit('error', error))
@@ -356,9 +363,10 @@ describe('STF ADB tunnel client', () => {
     })
 
   const transports = [
-    {label: 'unchanged ID', initialId: 7, finalId: 7, disconnect: true},
-    {label: 'replaced ID', initialId: 7, finalId: 8, disconnect: false},
-    {label: 'older SDK without an ID', initialId: undefined, finalId: undefined, disconnect: true},
+    {label: 'unchanged ID', initialId: 7, finalId: 7, disconnect: true, host: '127.0.0.1'},
+    {label: 'replaced ID', initialId: 7, finalId: 8, disconnect: false, host: '127.0.0.1'},
+    {label: 'older SDK without an ID', initialId: undefined, finalId: undefined, disconnect: true, host: '127.0.0.1'},
+    {label: 'IPv6-only daemon', initialId: 7, finalId: 7, disconnect: true, host: '::1'},
   ]
   for (const transport of transports) {
     it(`cleans up the SDK endpoint with ${transport.label}`,
@@ -378,7 +386,7 @@ describe('STF ADB tunnel client', () => {
           }
           const id = currentTransportId === undefined ? '' : ` transport_id:${currentTransportId}`
           return `127.0.0.1:${port}\tdevice${id}\n`
-        })
+        }, {host: transport.host})
         let tunnel: TunnelConnection | undefined
         try {
           tunnel = await connectTunnel({server: server.clientOptions.server, serial: 'PHONE', token: accessToken, adb})
@@ -389,6 +397,8 @@ describe('STF ADB tunnel client', () => {
           const commands = (await readFile(`${adb}.calls`, 'utf8')).trimEnd().split('\n')
           assert.deepEqual(commands, ['version', `connect ${tunnel.endpoint}`,
             ...(transport.disconnect ? [`disconnect ${tunnel.endpoint}`] : [])])
+          const hosts = (await readFile(`${adb}.hosts`, 'utf8')).trimEnd().split('\n')
+          assert.deepEqual(hosts, Array(transport.disconnect ? 2 : 1).fill(transport.host === '::1' ? '[::1]' : transport.host))
         }
         finally {
           local?.destroy()
@@ -397,11 +407,28 @@ describe('STF ADB tunnel client', () => {
       })
   }
 
-  it('clears a transport registered before the SDK connect command times out',
+  it('checks the version of an IPv6-only SDK daemon before opening a gateway session',
     {skip: process.platform === 'win32'}, async t => {
       const server = await fixture()
-      const adb = join(await mkdtemp(join(directory, 'sdk-connect-timeout-')), 'adb')
-      await writeFile(adb, `#!/bin/sh
+      const adb = await writeSdk(await mkdtemp(join(directory, 'sdk-ipv6-version-')))
+      mockAdbServer(t, () => '', {host: '::1', version: '0028'})
+      try {
+        await assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE', token: accessToken,
+          adb}), /ADB server version differs/)
+        assert.deepEqual(server.calls, [])
+        assert.equal(await readFile(`${adb}.calls`, 'utf8'), 'version\n')
+      }
+      finally {
+        await server.close()
+      }
+    })
+
+  for (const lateAccept of [false, true]) {
+    it(`clears a transport published after the first cleanup probe (late socket accept: ${lateAccept})`,
+      {skip: process.platform === 'win32'}, async t => {
+        const server = await fixture()
+        const adb = join(await mkdtemp(join(directory, 'sdk-connect-timeout-')), 'adb')
+        await writeFile(adb, `#!/bin/sh
 if [ "$1" = version ]; then
   printf 'Android Debug Bridge version 1.0.41\\n'
 elif [ "$5" = connect ]; then
@@ -412,36 +439,53 @@ elif [ "$5" = disconnect ]; then
   printf '%s\\n' "$6" > "$0.disconnected"
 fi
 `, {mode: 0o700})
-      const readTransport = () => readFile(`${adb}.transport`, 'utf8').then(value => value.trim(), () => '')
-      mockAdbServer(t, async () => {
-        const endpoint = await readTransport()
-        return endpoint ? `${endpoint}\toffline transport_id:7\n` : ''
-      })
-      const timedOut = assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE',
-        token: accessToken, adb, connectTimeoutMs: 2000}), /ADB tunnel connection timed out/)
-      void timedOut.catch(() => {})
-      let endpoint = ''
-      let local: net.Socket | undefined
-      try {
-        await waitUntil(async () => {
-          endpoint = await readTransport()
-          return endpoint !== ''
+        const readTransport = () => readFile(`${adb}.transport`, 'utf8').then(value => value.trim(), () => '')
+        let cleanupProbes = 0
+        mockAdbServer(t, async () => {
+          const endpoint = await readTransport()
+          if (!endpoint || ++cleanupProbes === 1) return ''
+          return `${endpoint}\toffline transport_id:7\n`
         })
-        local = net.createConnection({host: '127.0.0.1', port: Number(endpoint.split(':')[1])})
-        local.on('error', () => {})
-        await once(local, 'connect')
-        local.write('ADB transport registered')
-        await waitUntil(() => server.received.length > 0)
-        await timedOut
-        assert.equal(await readTransport(), '')
-        assert.equal((await readFile(`${adb}.disconnected`, 'utf8')).trim(), endpoint)
-        assert.deepEqual(server.calls.map(call => call.method), ['POST', 'DELETE'])
-      }
-      finally {
-        local?.destroy()
-        await server.close()
-      }
-    })
+        const controller = new AbortController()
+        const interrupted = assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE',
+          token: accessToken, adb, connectTimeoutMs: 2000, signal: controller.signal}),
+        lateAccept ? /cancelled|could not connect/ : /ADB tunnel connection timed out/)
+        void interrupted.catch(() => {})
+        let endpoint = ''
+        let local: net.Socket | undefined
+        try {
+          await waitUntil(async () => {
+            endpoint = await readTransport()
+            return endpoint !== ''
+          })
+          const port = Number(endpoint.split(':')[1])
+          if (lateAccept) {
+            const emit = net.Server.prototype.emit
+            t.mock.method(net.Server.prototype, 'emit', function(this: net.Server, event: string, ...args: unknown[]) {
+              if (event === 'connection' && (this.address() as net.AddressInfo)?.port === port) controller.abort()
+              return Reflect.apply(emit, this, [event, ...args])
+            })
+          }
+          local = net.createConnection({host: '127.0.0.1', port})
+          local.on('error', () => {})
+          await once(local, 'connect')
+          if (!lateAccept) {
+            local.write('ADB transport registered')
+            await waitUntil(() => server.received.length > 0)
+          }
+          await interrupted
+          assert.equal(controller.signal.aborted, lateAccept)
+          assert.equal(cleanupProbes, 2)
+          assert.equal(await readTransport(), '')
+          assert.equal((await readFile(`${adb}.disconnected`, 'utf8')).trim(), endpoint)
+          assert.deepEqual(server.calls.map(call => call.method), ['POST', 'DELETE'])
+        }
+        finally {
+          local?.destroy()
+          await server.close()
+        }
+      })
+  }
 
   it('confirms startup only after the SDK connects, with the session control credential', async () => {
     const server = await fixture({startupConfirmation: true})
@@ -630,6 +674,53 @@ fi
       assert.deepEqual(Buffer.concat(server.localReceived), packet)
       await expiry
       assert.equal(server.calls.at(-1)?.method, 'DELETE')
+    }
+    finally {
+      await server.close(tunnel)
+    }
+  })
+
+  it('keeps an idle tunnel open while the gateway answers heartbeat pings', {timeout: 5000}, async t => {
+    t.mock.timers.enable({apis: ['setTimeout']})
+    const server = await fixture()
+    let tunnel: TunnelConnection | undefined
+    try {
+      tunnel = await connectTunnel(server.clientOptions)
+      const stream = [...server.streams.clients][0]!
+      for (let probe = 0; probe < 4; probe++) {
+        const ping = once(stream, 'ping')
+        t.mock.timers.tick(10000)
+        await ping
+        // A server ping follows the automatic pong and confirms it was read.
+        const reply = once(stream, 'pong')
+        const marker = Buffer.from([probe])
+        stream.ping(marker)
+        const [pong] = await reply
+        assert.deepEqual(pong, marker)
+      }
+      await tunnel.close()
+      await tunnel.closed
+    }
+    finally {
+      await server.close(tunnel)
+    }
+  })
+
+  it('cleans up an idle tunnel when the gateway stops answering heartbeat pings', {timeout: 5000}, async t => {
+    t.mock.timers.enable({apis: ['setTimeout']})
+    const server = await fixture({autoPong: false})
+    let tunnel: TunnelConnection | undefined
+    try {
+      tunnel = await connectTunnel(server.clientOptions)
+      const stream = [...server.streams.clients][0]!
+      const ping = once(stream, 'ping')
+      t.mock.timers.tick(10000)
+      await ping
+      const closed = assert.rejects(tunnel.closed, /STF tunnel heartbeat timed out/)
+      t.mock.timers.tick(30000)
+      await closed
+      assert.deepEqual(server.adbCalls.map(args => args[4]), ['connect', 'disconnect'])
+      assert.deepEqual(server.calls.map(call => call.method), ['POST', 'DELETE'])
     }
     finally {
       await server.close(tunnel)

@@ -7,6 +7,7 @@ import https from 'node:https'
 import net from 'node:net'
 import {homedir} from 'node:os'
 import {delimiter, join, resolve} from 'node:path'
+import {setTimeout as delay} from 'node:timers/promises'
 import {promisify} from 'node:util'
 import WebSocket from 'ws'
 import {originUrl} from './types.mts'
@@ -15,6 +16,11 @@ import type {AdbDevice, GatewaySession} from './types.mts'
 const execFileAsync = promisify(execFile)
 const maxBufferedBytes = 1024 * 1024
 const maxDeviceListBytes = 1024 * 1024
+const adbProbeTimeoutMs = 1500
+const adbPollIntervalMs = 50
+type AdbHost = '127.0.0.1' | '::1'
+// adb's POSIX localhost client falls back to IPv6. Its Windows client uses IPv4.
+const adbHosts: readonly AdbHost[] = process.platform === 'win32' ? ['127.0.0.1'] : ['127.0.0.1', '::1']
 // adb can start a local daemon automatically when the host is localhost.
 const localAdbArgs = ['-H', 'localhost', '-P', '5037']
 const registerAdbKey = 'Add the public key (usually ~/.android/adbkey.pub) in STF Settings > Keys > ADB Keys.'
@@ -287,9 +293,10 @@ function adbEnvironment(): NodeJS.ProcessEnv {
   return env
 }
 
-async function localServerQuery(service: 'host:version' | 'host:devices-l'): Promise<string | undefined> {
+async function localServerQuery(host: AdbHost, service: 'host:version' | 'host:devices-l',
+  signal: AbortSignal): Promise<string | undefined> {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection({host: '127.0.0.1', port: 5037})
+    const socket = net.createConnection({host, port: 5037, signal})
     let data = Buffer.alloc(0)
     let done = false
     const finish = (error?: Error, result?: string) => {
@@ -308,8 +315,10 @@ async function localServerQuery(service: 'host:version' | 'host:devices-l'): Pro
     socket.setTimeout(2000, () => finish(new Error('Cannot inspect the local ADB server')))
     socket.once('connect', () => socket.write(`${service.length.toString(16).padStart(4, '0')}${service}`))
     socket.once('error', (error: NodeJS.ErrnoException) => {
-      finish(error.code === 'ECONNREFUSED' ? undefined :
-        new Error('Cannot inspect the local ADB server'))
+      // Some systems have no IPv6 loopback at all.
+      const noDaemon = error.code === 'ECONNREFUSED' || (host === '::1' &&
+        (error.code === 'EAFNOSUPPORT' || error.code === 'EADDRNOTAVAIL' || error.code === 'ENETUNREACH'))
+      finish(noDaemon ? undefined : new Error('Cannot inspect the local ADB server'))
     })
     socket.once('close', () => {
       if (!done) {
@@ -337,15 +346,17 @@ async function localServerQuery(service: 'host:version' | 'host:devices-l'): Pro
   })
 }
 
-async function localServerVersion(): Promise<number | undefined> {
-  const result = await localServerQuery('host:version')
-  if (result === undefined) return
-  if (!/^[a-f0-9]{1,16}$/i.test(result)) throw new Error('Cannot inspect the local ADB server')
-  return parseInt(result, 16)
+async function findLocalAdbServer(signal: AbortSignal, pinnedHost?: AdbHost) {
+  for (const host of pinnedHost ? [pinnedHost] : adbHosts) {
+    const result = await localServerQuery(host, 'host:version', signal)
+    if (result === undefined) continue
+    if (!/^[a-f0-9]{1,16}$/i.test(result)) throw new Error('Cannot inspect the local ADB server')
+    return {host, version: parseInt(result, 16)}
+  }
 }
 
-async function localAdbTransport(endpoint: string): Promise<{id?: string} | undefined> {
-  const devices = await localServerQuery('host:devices-l')
+async function localAdbTransport(host: AdbHost, endpoint: string, signal: AbortSignal): Promise<{id?: string} | undefined> {
+  const devices = await localServerQuery(host, 'host:devices-l', signal)
   const transport = devices?.split('\n').find(line => line.split(/\s/, 1)[0] === endpoint)
   if (!transport) return
   const id = /(?:^|\s)transport_id:(\d+)(?:\s|$)/.exec(transport)?.[1]
@@ -401,34 +412,56 @@ async function sdkRunner(
   if (!version) {
     throw new Error('Cannot determine the selected SDK adb version')
   }
-  const serverVersion = await localServerVersion()
-  if (serverVersion !== undefined && serverVersion !== Number(version[1])) {
-    throw new Error('ADB server version differs; use --adb from the Android Studio SDK')
-  }
-  const fingerprint = serverVersion === undefined ? await adbKeyFingerprint(env) : undefined
-  let transportId: string | undefined
-  let connectMayOwnEndpoint = false
-  const runAdb = async (args: string[]) => {
-    const connecting = args[localAdbArgs.length] === 'connect'
-    if (connecting) cancelled(connectSignal)
-    else if (!connectMayOwnEndpoint || (transportId === undefined && !hasLocalConnection())) return
-    const currentVersion = await localServerVersion()
-    if (connecting) cancelled(connectSignal)
-    if (currentVersion !== undefined && currentVersion !== Number(version[1])) {
+  let pinnedHost: AdbHost | undefined
+  const compatibleServer = async (signal: AbortSignal) => {
+    const server = await findLocalAdbServer(signal, pinnedHost)
+    if (server && server.version !== Number(version[1])) {
       throw new Error('ADB server version differs; use --adb from the Android Studio SDK')
     }
+    return server
+  }
+  const fingerprint = await compatibleServer(connectSignal) ? undefined : await adbKeyFingerprint(env)
+  let transportId: string | undefined
+  let connectMayOwnEndpoint = false
+
+  const findTransportForCleanup = async (endpoint: string): Promise<AdbHost | undefined> => {
+    const signal = AbortSignal.timeout(adbProbeTimeoutMs)
+    do {
+      if (transportId !== undefined || hasLocalConnection()) {
+        const server = await compatibleServer(signal)
+        if (server) {
+          pinnedHost ??= server.host
+          const current = await localAdbTransport(server.host, endpoint, signal)
+          if (current) return transportId === undefined || current.id === transportId ? server.host : undefined
+        }
+      }
+      if (transportId !== undefined) return
+      // The daemon can still be registering the transport after the SDK child exits.
+      await delay(adbPollIntervalMs, undefined, {signal})
+    } while (!signal.aborted)
+  }
+
+  const runAdb = async (args: string[]) => {
+    const connecting = args[localAdbArgs.length] === 'connect'
     const endpoint = args[localAdbArgs.length + 1]!
+    let host: AdbHost | undefined
     if (connecting) {
-      if (await localAdbTransport(endpoint)) throw new AdbEndpointInUseError()
+      cancelled(connectSignal)
+      const server = await compatibleServer(connectSignal)
+      host = server?.host
+      pinnedHost = host
+      if (host && await localAdbTransport(host, endpoint, connectSignal)) throw new AdbEndpointInUseError()
       cancelled(connectSignal)
     }
     else {
-      const current = currentVersion === undefined ? undefined : await localAdbTransport(endpoint)
-      if (!current || (transportId !== undefined && current.id !== transportId)) return
+      if (!connectMayOwnEndpoint) return
+      host = await findTransportForCleanup(endpoint)
+      if (!host) return
     }
+    const sdkArgs = host ? ['-H', host === '::1' ? '[::1]' : host, ...args.slice(2)] : args
     let output: string
     let failed = false
-    const command = execFileAsync(adb, args, {
+    const command = execFileAsync(adb, sdkArgs, {
       env, timeout: connecting ? timeout : Math.min(timeout, 3000),
       maxBuffer: 65536, windowsHide: true,
       ...(connecting ? {signal: connectSignal} : {})
@@ -459,7 +492,11 @@ async function sdkRunner(
         failed = true
       }
       else if (!failed) {
-        transportId = (await localAdbTransport(endpoint))?.id
+        const server = await compatibleServer(connectSignal)
+        if (server) {
+          pinnedHost ??= server.host
+          transportId = (await localAdbTransport(server.host, endpoint, connectSignal))?.id
+        }
       }
     }
     // Keep arbitrary SDK output out of the reported error.
@@ -473,6 +510,39 @@ function withTimeout<T>(promise: Promise<T>, timeout: number): Promise<T> {
     const timer = setTimeout(() => reject(new Error('ADB tunnel connection timed out')), timeout)
     promise.then(resolve, reject).finally(() => clearTimeout(timer))
   })
+}
+
+function watchGateway(ws: WebSocket, onUnresponsive: () => void): () => void {
+  const intervalMs = 10000
+  // Allow time for the WebSocket reader to resume after local ADB backpressure.
+  const responseTimeoutMs = 30000
+  let probeNumber = 0
+  let pending: Buffer | undefined
+  let timer = setTimeout(sendPing, intervalMs)
+
+  function sendPing() {
+    if (ws.readyState !== WebSocket.OPEN) return
+    const probe = Buffer.from(String(++probeNumber))
+    pending = probe
+    timer = setTimeout(onUnresponsive, responseTimeoutMs)
+    ws.ping(probe, true, error => {
+      if (error && pending === probe) onUnresponsive()
+    })
+  }
+
+  function onPong(payload: Buffer) {
+    if (!pending?.equals(payload)) return
+    pending = undefined
+    clearTimeout(timer)
+    timer = setTimeout(sendPing, intervalMs)
+  }
+
+  ws.on('pong', onPong)
+  return () => {
+    pending = undefined
+    clearTimeout(timer)
+    ws.off('pong', onPong)
+  }
 }
 
 export async function connectTunnel(options: ConnectTunnelOptions): Promise<TunnelConnection> {
@@ -522,6 +592,7 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
   let adbConnect: Promise<void> | undefined
   let finished = false
   let cleanup: Promise<void> | undefined
+  let stopWatchingGateway: (() => void) | undefined
   let resolveClosed: () => void
   let rejectClosed: (error: Error) => void
   const closed = new Promise<void>((resolve, reject) => {
@@ -535,6 +606,7 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
       return cleanup
     }
     finished = true
+    stopWatchingGateway?.()
     connectAbort.abort()
     options.signal?.removeEventListener('abort', onAbort)
     // Keep the accepted SDK transport visible until the fenced disconnect has run.
@@ -630,8 +702,11 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
       await closed
       throw new Error('STF tunnel closed during connection')
     }
+    stopWatchingGateway = watchGateway(ws, () => {
+      void finish(new Error('STF tunnel heartbeat timed out; select the device again to reconnect'))
+    })
     listener = net.createServer(socket => {
-      if (local || finished) {
+      if (local || (finished && !attemptedAdb)) {
         socket.destroy()
         return
       }
@@ -640,6 +715,8 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
       socket.setKeepAlive(true, 10000)
       socket.pause()
       socket.on('error', () => void finish(new Error('Local ADB connection failed')))
+      // Allow cleanup to see a socket accepted after cancellation, without forwarding it.
+      if (finished) return
       socket.on('close', () => {
         if (!finished) {
           void finish(new Error('Local ADB connection closed'))
