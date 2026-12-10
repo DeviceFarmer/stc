@@ -34,9 +34,9 @@ after(async () => {
   await rm(directory, {recursive: true, force: true})
 })
 
-async function waitUntil(predicate: () => boolean): Promise<void> {
+async function waitUntil(predicate: () => boolean | Promise<boolean>): Promise<void> {
   const deadline = Date.now() + 3000
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (Date.now() >= deadline) {
       throw new Error('Test condition timed out')
     }
@@ -51,6 +51,7 @@ async function fixture(options: {
   onStream?: (stream: WebSocket) => void
   ticketMs?: number
   sessionMs?: number
+  gatewayClockOffsetMs?: number
   deviceList?: unknown
   sessionError?: {status: number, payload: unknown}
   expectedFingerprints?: string[]
@@ -65,6 +66,7 @@ async function fixture(options: {
   const localReceived: Buffer[] = []
   let origin = ''
   let streamReady = false
+  let sessionDeadline = 0
   let local: net.Socket | undefined
   const handler: http.RequestListener = (request, response) => {
     calls.push({method: request.method!, url: request.url!,
@@ -101,10 +103,13 @@ async function fixture(options: {
       }
       const websocketUrl = options.streamUrl ? options.streamUrl(origin) :
         `${origin.replace(/^http/, 'ws')}/adb-tunnel/v1/sessions/session1/stream`
+      const sessionMs = options.sessionMs ?? 3600000
+      const gatewayNow = Date.now() + (options.gatewayClockOffsetMs ?? 0)
+      sessionDeadline = performance.now() + sessionMs
       response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
         id: 'session1', serial: 'PHONE', websocketUrl, ticket: streamTicket,
-        controlToken, expiresAt: new Date(Date.now() + (options.ticketMs ?? 60000)).toISOString(),
-        sessionExpiresAt: new Date(Date.now() + (options.sessionMs ?? 3600000)).toISOString(),
+        controlToken, expiresAt: new Date(gatewayNow + (options.ticketMs ?? 60000)).toISOString(),
+        sessionExpiresAt: new Date(gatewayNow + sessionMs).toISOString(),
         ...(options.startupConfirmation ? {startupConfirmation: true} : {})
       }))
     })
@@ -123,6 +128,8 @@ async function fixture(options: {
   })
   streams.on('connection', stream => {
     streamReady = true
+    const deadline = setTimeout(() => stream.close(), Math.max(0, sessionDeadline - performance.now()))
+    stream.once('close', () => clearTimeout(deadline))
     stream.on('message', (data, binary) => {
       assert.equal(binary, true)
       received.push(Buffer.from(data as Buffer))
@@ -135,7 +142,7 @@ async function fixture(options: {
   origin = `${options.tls ? 'https' : 'http'}://127.0.0.1:${(server.address() as net.AddressInfo).port}`
   const runAdb = async (args: string[]) => {
     adbCalls.push(args)
-    assert.deepEqual(args.slice(0, 4), ['-H', '127.0.0.1', '-P', '5037'])
+    assert.deepEqual(args.slice(0, 4), ['-H', 'localhost', '-P', '5037'])
     if (args[4] === 'connect') {
       assert.equal(streamReady, true, 'WebSocket must be ready before SDK adb connect')
       local = net.createConnection({host: '127.0.0.1', port: Number(args[5]!.split(':')[1])})
@@ -332,7 +339,11 @@ describe('STF ADB tunnel client', () => {
     {skip: process.platform === 'win32'}, async t => {
       const server = await fixture({startupConfirmation: true})
       const adb = await writeSdk(await mkdtemp(join(directory, 'sdk-racing-')), 'already connected')
-      mockAdbServer(t, () => '')
+      mockAdbServer(t, async () => {
+        const calls = await readFile(`${adb}.calls`, 'utf8')
+        const endpoint = /^connect (127\.0\.0\.1:\d+)$/m.exec(calls)?.[1]
+        return endpoint ? `${endpoint}\tdevice transport_id:7\n` : ''
+      })
       try {
         await assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE', token: accessToken,
           adb}), /Local SDK adb already uses this endpoint/)
@@ -344,12 +355,17 @@ describe('STF ADB tunnel client', () => {
       }
     })
 
-  for (const replace of [false, true]) {
-    it(`disconnects only the captured SDK transport (transport replaced: ${replace})`,
+  const transports = [
+    {label: 'unchanged ID', initialId: 7, finalId: 7, disconnect: true},
+    {label: 'replaced ID', initialId: 7, finalId: 8, disconnect: false},
+    {label: 'older SDK without an ID', initialId: undefined, finalId: undefined, disconnect: true},
+  ]
+  for (const transport of transports) {
+    it(`cleans up the SDK endpoint with ${transport.label}`,
       {skip: process.platform === 'win32'}, async t => {
         const server = await fixture()
         const adb = await writeSdk(await mkdtemp(join(directory, 'sdk-transport-')))
-        let currentTransportId = 7
+        let currentTransportId = transport.initialId
         let local: net.Socket | undefined
         mockAdbServer(t, async () => {
           const commands = await readFile(`${adb}.calls`, 'utf8')
@@ -360,18 +376,19 @@ describe('STF ADB tunnel client', () => {
             local.on('error', () => {})
             await once(local, 'connect')
           }
-          return `127.0.0.1:${port}\tdevice transport_id:${currentTransportId}\n`
+          const id = currentTransportId === undefined ? '' : ` transport_id:${currentTransportId}`
+          return `127.0.0.1:${port}\tdevice${id}\n`
         })
         let tunnel: TunnelConnection | undefined
         try {
           tunnel = await connectTunnel({server: server.clientOptions.server, serial: 'PHONE', token: accessToken, adb})
-          if (replace) currentTransportId++
+          currentTransportId = transport.finalId
           const disconnected = once(local!, 'close')
           await tunnel.close()
           await disconnected
           const commands = (await readFile(`${adb}.calls`, 'utf8')).trimEnd().split('\n')
           assert.deepEqual(commands, ['version', `connect ${tunnel.endpoint}`,
-            ...(replace ? [] : [`disconnect ${tunnel.endpoint}`])])
+            ...(transport.disconnect ? [`disconnect ${tunnel.endpoint}`] : [])])
         }
         finally {
           local?.destroy()
@@ -379,6 +396,52 @@ describe('STF ADB tunnel client', () => {
         }
       })
   }
+
+  it('clears a transport registered before the SDK connect command times out',
+    {skip: process.platform === 'win32'}, async t => {
+      const server = await fixture()
+      const adb = join(await mkdtemp(join(directory, 'sdk-connect-timeout-')), 'adb')
+      await writeFile(adb, `#!/bin/sh
+if [ "$1" = version ]; then
+  printf 'Android Debug Bridge version 1.0.41\\n'
+elif [ "$5" = connect ]; then
+  printf '%s\\n' "$6" > "$0.transport"
+  exec sleep 15
+elif [ "$5" = disconnect ]; then
+  rm "$0.transport"
+  printf '%s\\n' "$6" > "$0.disconnected"
+fi
+`, {mode: 0o700})
+      const readTransport = () => readFile(`${adb}.transport`, 'utf8').then(value => value.trim(), () => '')
+      mockAdbServer(t, async () => {
+        const endpoint = await readTransport()
+        return endpoint ? `${endpoint}\toffline transport_id:7\n` : ''
+      })
+      const timedOut = assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE',
+        token: accessToken, adb, connectTimeoutMs: 2000}), /ADB tunnel connection timed out/)
+      void timedOut.catch(() => {})
+      let endpoint = ''
+      let local: net.Socket | undefined
+      try {
+        await waitUntil(async () => {
+          endpoint = await readTransport()
+          return endpoint !== ''
+        })
+        local = net.createConnection({host: '127.0.0.1', port: Number(endpoint.split(':')[1])})
+        local.on('error', () => {})
+        await once(local, 'connect')
+        local.write('ADB transport registered')
+        await waitUntil(() => server.received.length > 0)
+        await timedOut
+        assert.equal(await readTransport(), '')
+        assert.equal((await readFile(`${adb}.disconnected`, 'utf8')).trim(), endpoint)
+        assert.deepEqual(server.calls.map(call => call.method), ['POST', 'DELETE'])
+      }
+      finally {
+        local?.destroy()
+        await server.close()
+      }
+    })
 
   it('confirms startup only after the SDK connects, with the session control credential', async () => {
     const server = await fixture({startupConfirmation: true})
@@ -445,6 +508,10 @@ describe('STF ADB tunnel client', () => {
 if [ "$1" = version ]; then
   printf 'Android Debug Bridge version 1.0.41\\n'
 elif [ "$5" = connect ]; then
+  if [ "$2" != localhost ]; then
+    printf '* cannot start server on remote host\\n' >&2
+    exit 1
+  fi
   printf 'failed to authenticate to %s\\n' "$6"
   printf '%s\\n' ${accessToken} >&2
 fi
@@ -534,17 +601,35 @@ fi
     }
   })
 
-  it('keeps an attached stream after ticket expiry and closes at the session deadline', async () => {
+  it('keeps an attached stream after ticket expiry until the gateway closes it', async () => {
     const server = await fixture({ticketMs: 80, sessionMs: 220})
     let tunnel: TunnelConnection | undefined
     try {
       tunnel = await connectTunnel(server.clientOptions)
       let ended = false
       void tunnel.closed.then(() => { ended = true }, () => { ended = true })
-      const expiry = assert.rejects(tunnel.closed, /session expired/)
+      const expiry = assert.rejects(tunnel.closed, /stream closed/)
       await new Promise(resolve => setTimeout(resolve, 110))
       assert.equal(ended, false, 'one-use ticket expiry must not end an attached ADB session')
       await expiry
+    }
+    finally {
+      await server.close(tunnel)
+    }
+  })
+
+  it('streams until the gateway deadline when the client clock runs ahead', async () => {
+    const server = await fixture({gatewayClockOffsetMs: -120000, ticketMs: 80, sessionMs: 350})
+    let tunnel: TunnelConnection | undefined
+    try {
+      tunnel = await connectTunnel(server.clientOptions)
+      const expiry = assert.rejects(tunnel.closed, /stream closed/)
+      const packet = Buffer.from([0, 255, 0])
+      server.local.write(packet)
+      await waitUntil(() => server.localReceived.length > 0)
+      assert.deepEqual(Buffer.concat(server.localReceived), packet)
+      await expiry
+      assert.equal(server.calls.at(-1)?.method, 'DELETE')
     }
     finally {
       await server.close(tunnel)

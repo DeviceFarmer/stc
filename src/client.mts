@@ -15,7 +15,8 @@ import type {AdbDevice, GatewaySession} from './types.mts'
 const execFileAsync = promisify(execFile)
 const maxBufferedBytes = 1024 * 1024
 const maxDeviceListBytes = 1024 * 1024
-const localAdbArgs = ['-H', '127.0.0.1', '-P', '5037']
+// adb can start a local daemon automatically when the host is localhost.
+const localAdbArgs = ['-H', 'localhost', '-P', '5037']
 const registerAdbKey = 'Add the public key (usually ~/.android/adbkey.pub) in STF Settings > Keys > ADB Keys.'
 const gatewayErrors = new Map([
   ['adb_key_missing', `This STF account has no registered ADB key. ${registerAdbKey}`],
@@ -231,7 +232,6 @@ function validateSession(value: unknown, server: URL, serial: string): GatewaySe
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(session.id) || session.serial !== serial ||
       (session.startupConfirmation !== undefined && session.startupConfirmation !== true) ||
       !Number.isFinite(Date.parse(session.expiresAt)) ||
-      Date.parse(session.expiresAt) <= Date.now() ||
       !Number.isFinite(Date.parse(session.sessionExpiresAt)) ||
       Date.parse(session.sessionExpiresAt) < Date.parse(session.expiresAt) ||
       /\s/.test(session.ticket) || /\s/.test(session.controlToken)) {
@@ -384,7 +384,8 @@ async function adbKeyFingerprint(env: NodeJS.ProcessEnv): Promise<string | undef
 async function sdkRunner(
   adb: string,
   timeout: number,
-  connectSignal: AbortSignal
+  connectSignal: AbortSignal,
+  hasLocalConnection: () => boolean
 ) {
   const env = adbEnvironment()
   let versionText: string
@@ -406,10 +407,11 @@ async function sdkRunner(
   }
   const fingerprint = serverVersion === undefined ? await adbKeyFingerprint(env) : undefined
   let transportId: string | undefined
+  let connectMayOwnEndpoint = false
   const runAdb = async (args: string[]) => {
     const connecting = args[localAdbArgs.length] === 'connect'
     if (connecting) cancelled(connectSignal)
-    else if (transportId === undefined) return
+    else if (!connectMayOwnEndpoint || (transportId === undefined && !hasLocalConnection())) return
     const currentVersion = await localServerVersion()
     if (connecting) cancelled(connectSignal)
     if (currentVersion !== undefined && currentVersion !== Number(version[1])) {
@@ -420,38 +422,48 @@ async function sdkRunner(
       if (await localAdbTransport(endpoint)) throw new AdbEndpointInUseError()
       cancelled(connectSignal)
     }
-    else if (currentVersion === undefined || (await localAdbTransport(endpoint))?.id !== transportId) {
-      return
+    else {
+      const current = currentVersion === undefined ? undefined : await localAdbTransport(endpoint)
+      if (!current || (transportId !== undefined && current.id !== transportId)) return
     }
     let output: string
+    let failed = false
+    const command = execFileAsync(adb, args, {
+      env, timeout: connecting ? timeout : Math.min(timeout, 3000),
+      maxBuffer: 65536, windowsHide: true,
+      ...(connecting ? {signal: connectSignal} : {})
+    })
+    // Aborting execFile can reject before the child has actually exited.
+    const connectClosed = connecting ? new Promise<void>(resolve => {
+      command.child.once('close', () => resolve())
+    }) : undefined
     try {
-      const result = await execFileAsync(adb, args, {
-        env, timeout: connecting ? timeout : Math.min(timeout, 3000),
-        maxBuffer: 65536, windowsHide: true,
-        ...(connecting ? {signal: connectSignal} : {})
-      })
+      const result = await command
       output = result.stdout + '\n' + result.stderr
     }
     catch (error) {
-      if (connectSignal.aborted && connecting) cancelled(connectSignal)
+      failed = true
       const {stdout, stderr} = error as {stdout?: unknown, stderr?: unknown}
-      const lines = `${typeof stdout === 'string' ? stdout : ''}\n${typeof stderr === 'string' ? stderr : ''}`
-      if (connecting && lines.split(/\r?\n/).includes(`failed to authenticate to ${endpoint}`)) {
-        throw new AdbAuthenticationError()
-      }
-      // Keep arbitrary SDK output out of the reported error.
-      // eslint-disable-next-line preserve-caught-error
-      throw new Error('SDK adb could not complete the requested connection')
+      output = `${typeof stdout === 'string' ? stdout : ''}\n${typeof stderr === 'string' ? stderr : ''}`
     }
     if (connecting) {
+      await connectClosed
       const lines = output.split(/\r?\n/)
-      if (lines.includes(`failed to authenticate to ${endpoint}`)) throw new AdbAuthenticationError()
       if (lines.includes(`already connected to ${endpoint}`)) throw new AdbEndpointInUseError()
+      // The endpoint was free at preflight. If no transport ID was captured,
+      // cleanup still requires an accepted socket on this listener.
+      connectMayOwnEndpoint = true
+      cancelled(connectSignal)
+      if (lines.includes(`failed to authenticate to ${endpoint}`)) throw new AdbAuthenticationError()
       if (!lines.includes(`connected to ${endpoint}`)) {
-        throw new Error('SDK adb could not complete the requested connection')
+        failed = true
       }
-      transportId = (await localAdbTransport(endpoint))?.id
+      else if (!failed) {
+        transportId = (await localAdbTransport(endpoint))?.id
+      }
     }
+    // Keep arbitrary SDK output out of the reported error.
+    if (failed) throw new Error('SDK adb could not complete the requested connection')
   }
   return {runAdb, adbKeyFingerprints: fingerprint ? [fingerprint] : []}
 }
@@ -478,8 +490,9 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
   const connectAbort = new AbortController()
   const connectSignal = options.signal ? AbortSignal.any([options.signal, connectAbort.signal]) :
     connectAbort.signal
+  let local: net.Socket | undefined
   const {runAdb, adbKeyFingerprints} = options.runAdb ? {runAdb: options.runAdb, adbKeyFingerprints: []} :
-    await sdkRunner(await resolveAdb(options.adb), timeout, connectSignal)
+    await sdkRunner(await resolveAdb(options.adb), timeout, connectSignal, () => local !== undefined)
   cancelled(options.signal)
   const sessionsUrl = new URL('/adb-tunnel/v1/sessions', server)
   const response = await requestJson(
@@ -503,14 +516,12 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
   }
   const controlUrl = new URL(`${sessionsUrl.pathname}/${session.id}`, server)
   let listener: net.Server | undefined
-  let local: net.Socket | undefined
   let ws: WebSocket | undefined
   let endpoint = ''
   let attemptedAdb = false
   let adbConnect: Promise<void> | undefined
   let finished = false
   let cleanup: Promise<void> | undefined
-  let expiry: NodeJS.Timeout | undefined
   let resolveClosed: () => void
   let rejectClosed: (error: Error) => void
   const closed = new Promise<void>((resolve, reject) => {
@@ -525,7 +536,6 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
     }
     finished = true
     connectAbort.abort()
-    clearTimeout(expiry)
     options.signal?.removeEventListener('abort', onAbort)
     // Keep the accepted SDK transport visible until the fenced disconnect has run.
     local?.pause()
@@ -587,6 +597,7 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
       perMessageDeflate: false
     })
     ws.on('error', () => void finish(new Error('Cannot establish a verified STF tunnel stream')))
+    // The gateway closes expired sessions using its own clock.
     ws.on('close', () => {
       if (!finished) {
         void finish(new Error('STF tunnel stream closed; select the device again to reconnect'))
@@ -614,8 +625,6 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
       }),
       closed.then(() => { throw new Error('STF tunnel closed during connection') })
     ]), timeout)
-    expiry = setTimeout(() => void finish(new Error('STF tunnel session expired')),
-      Math.min(Date.parse(session.sessionExpiresAt) - Date.now(), 2147483647))
     cancelled(options.signal)
     if (finished) {
       await closed
