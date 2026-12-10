@@ -1,6 +1,6 @@
 {
   "name": "@devicefarmer/stc",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Command-line client for STF: sign in with an access token and connect adb to STF devices through the STF ADB gateway.",
   "keywords": [
     "adb",
