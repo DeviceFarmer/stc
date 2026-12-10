@@ -30,10 +30,14 @@ npm install --global --prefix "$dir/prefix" --no-audit --no-fund "$dir"/*.tgz
 expected=$(node -p 'require("./package.json").version')
 # From another directory, so nothing resolves against the checkout.
 actual=$(cd / && "$dir/prefix/bin/stc" --version)
-case "$actual" in
-  *"$expected"*) echo "installed stc reports $expected" ;;
-  *)
-    echo "::error::installed stc --version printed '$actual', expected $expected"
-    exit 1
-    ;;
-esac
+if [[ "$actual" != "$expected" ]]; then
+  echo "::error::installed stc --version printed '$actual', expected $expected"
+  exit 1
+fi
+
+help=$(cd / && "$dir/prefix/bin/stc" adb connect --help)
+if [[ "$help" != *'stc adb connect SERIAL'* ]]; then
+  echo "::error::installed stc does not show adb connect help"
+  exit 1
+fi
+echo "installed stc reports $expected and supports adb connect"
