@@ -23,6 +23,10 @@
     "type": "git",
     "url": "git+https://github.com/DeviceFarmer/stc.git"
   },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/koral--"
+  },
   "type": "module",
   "bin": {
     "stc": "dist/stc.mjs"
